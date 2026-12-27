@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.11.2] - 2026-12-27
+
+### Changed
+  - Refresh the pinned official `python:3.11-slim-trixie` Docker base image.
+  - Update Debian system libraries in the base image, including glibc, OpenSSL and zlib.
+
+### Security
+  - Include Debian security fixes in the updated glibc and zlib packages.
+
+### Notes
+  - Docker maintenance release; no EggScan application feature changes.
+  - Python remains at version 3.11.18 in the base image.
+
 ## [1.11.1] - 2026-11-11
 
 ### Changed
