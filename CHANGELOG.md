@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.11.3] - 2026-12-31
+
+### Fixed
+  - Include recent changes from SQLite's write-ahead log in systemd upgrade backups. Verify the backup before changing packages or application files.
+  - Stream database downloads from the data directory to reduce memory use and allow backups larger than Docker's 64 MiB temporary filesystem.
+  - Check that both systemd services are running and the web interface shows the expected version before reporting a successful update.
+  - Fix startup failures on Python 3.14 by using a compatible version of `python-nmap` for native installations.
+
+### Changed
+  - Check available disk space before creating a backup and verify the copy before download.
+  - Use SQLite 3.55.0 on AMD64 and ARM64 to fix a rare database corruption issue with concurrent writes.
+  - Refresh the pinned official `python:3.11-slim-trixie` Docker base image and update Python dependencies.
+
+### Security
+  - Reject unexpected links, special files and incorrect file ownership during systemd installation.
+  - Require OAuthLib 4.0.1 or newer and urllib3 2.8.1 or newer.
+
 ## [1.11.2] - 2026-12-27
 
 ### Changed

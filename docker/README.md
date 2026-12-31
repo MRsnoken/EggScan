@@ -78,8 +78,12 @@ image may not support a database upgraded by a newer version.
 
 ## Backup
 
-Settings provides a database backup download. It does not include the session
-key. For a full volume backup, stop both services first:
+EggScan verifies database backups and streams downloads from `/data`.
+This allows backups larger than the 64 MiB available in `/tmp`. Leave space
+in the data volume for a full database copy plus 8 MiB.
+
+The database download in Settings excludes the session key. For a full
+volume backup, stop both services first:
 
 ```bash
 docker compose -f docker/compose.yaml stop

@@ -151,7 +151,7 @@ See the [Security Notice](#-security-notice) before setting up remote access.
 - Optional admin review queue for known devices that have been offline for a chosen period
 - Optional presence history for known devices with observed online/offline periods and configurable retention
 - Admin CSV export for the currently filtered device view
-- Database backup download from the Settings page (admin only)
+- Verified database backup download from Settings (admin only)
 - Separated scan worker and web UI for improved stability
 - Production-ready web serving via Gunicorn (systemd or Docker)
 
@@ -193,6 +193,12 @@ Expand the instructions below for your installation method.
 
 The installer automatically selects `apt-get` or `dnf`, installs the appropriate package names and verifies that Python 3.10 or newer is available. The About page web updater supports the same system families when systemd is available. Other Linux distributions require manual installation and manual updates.
 
+For manual upgrades, run the installer from the complete release directory
+outside `/opt/eggscan`. The installer creates and verifies a database backup
+in `/opt/eggscan/_backup_*` before changing packages or application files.
+Both upgrades and backup downloads from Settings require space for a full
+database copy plus 8 MiB in the data directory.
+
 Run:
 
   ```bash
@@ -212,7 +218,7 @@ The installer will:
 - Create the main systemd services (`eggscan-web.service` and `eggscan-scan.service`)
 - Install the manual updater service (`eggscan-update.service`, not enabled at boot)
 - Apply restricted file permissions and scan-worker network capabilities
-- Start EggScan automatically
+- Start EggScan and check that both services are running and the web interface shows the installed version
 
 
 After installation, open:
@@ -226,6 +232,7 @@ Listed in requirements.txt:
 
 - Flask
 - Flask-SQLAlchemy
+- sqlean.py (bundled SQLite on AMD64 and ARM64)
 - Flask-Login
 - Flask-Bcrypt
 - python-nmap

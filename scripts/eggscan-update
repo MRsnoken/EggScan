@@ -34,6 +34,7 @@ TIMEOUT_SECONDS = 30
 
 REQUIRED_PATHS = (
     "eggscan.py",
+    "eggscan_backup.py",
     "version.json",
     "requirements.txt",
     "templates",
@@ -429,6 +430,8 @@ def run_update(force: bool, dry_run: bool) -> int:
             latest_version=latest_tag,
             release_url=html_url,
         )
+        if read_current_version() != latest_tag:
+            raise RuntimeError("installed version does not match the requested release")
         msg = f"Update complete: EggScan {latest_tag}"
         log(msg)
         write_status(

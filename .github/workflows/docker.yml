@@ -16,6 +16,9 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/security.yml
+
   validate:
     name: Validate ${{ matrix.platform }}
     strategy:
@@ -74,6 +77,20 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ steps.version.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
+      - name: Test the packaged app without network access
+        run: |
+          docker run --rm --network none --read-only --tmpfs /tmp:mode=1777,size=64m \
+            --volume "$PWD/tests:/tests:ro" --entrypoint python \
+            eggscan:ci-${{ matrix.architecture }} -m unittest discover -s /tests -v
+      - name: Check image for fixable high and critical vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: eggscan:ci-${{ matrix.architecture }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
       - name: Validate container startup
         env:
           EGGSCAN_IMAGE: eggscan:ci-${{ matrix.architecture }}
@@ -89,6 +106,10 @@ jobs:
           assert os.geteuid() == 10001
           assert eggscan.CONTAINER_MODE
           assert eggscan.DATA_DIR == '/data'
+          with eggscan.app.app_context(), eggscan.db.engine.connect() as conn:
+              assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+              assert conn.exec_driver_sql("SELECT sqlite_version()").scalar_one() == eggscan.sqlite3.sqlite_version
+              assert eggscan.sqlite3.sqlite_version_info >= (3, 51, 3)
           assert eggscan.APP_VERSION == json.load(open('version.json'))['version']
           assert not eggscan.get_updater_platform_info()['supported']
           try:
@@ -130,7 +151,7 @@ jobs:
 
   publish:
     name: Publish release image
-    needs: validate
+    needs: [checks, validate]
     if: (github.event_name == 'release' && !github.event.release.draft) || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -189,7 +210,7 @@ jobs:
               ], check=True)
               comparison = subprocess.run([
                   'git', 'diff', '--quiet', 'FETCH_HEAD', 'HEAD', '--',
-                  'eggscan.py', 'templates', 'static', 'version.json',
+                  'eggscan.py', 'eggscan_backup.py', 'templates', 'static', 'version.json',
               ])
               if comparison.returncode != 0:
                   raise SystemExit('Application changes require a new EggScan release')

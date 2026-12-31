@@ -37,10 +37,71 @@ APP_MAIN="$INSTALL_DIR/eggscan.py"
 UPDATER_SOURCE="$SCRIPT_DIR/scripts/eggscan-update"
 UPDATER_SERVICE_SOURCE="$SCRIPT_DIR/systemd/eggscan-update.service"
 
-if [ ! -f "$SCRIPT_DIR/requirements.txt" ]; then
-  echo "ERROR: requirements.txt is missing. Download the complete EggScan source before installing."
+APP_FILES=(eggscan.py eggscan_backup.py requirements.txt version.json install_eggscan.sh)
+DOC_FILES=(CHANGELOG.md README.md LICENSE)
+APP_TREES=(templates static scripts systemd)
+
+unsafe_path() {
+  echo "ERROR: Unexpected type, link or owner at $1. Check the installation before continuing." >&2
   exit 1
-fi
+}
+
+check_file() {
+  local path="$1"
+  [ ! -L "$path" ] || unsafe_path "$path"
+  if [ -e "$path" ]; then
+    [ -f "$path" ] && [ "$(stat -c %h -- "$path")" = 1 ] || unsafe_path "$path"
+  fi
+}
+
+check_tree() {
+  local path="$1" unexpected
+  [ ! -L "$path" ] || unsafe_path "$path"
+  if [ -e "$path" ]; then
+    [ -d "$path" ] || unsafe_path "$path"
+    unexpected="$(find "$path" ! -type d \( ! -type f -o -links +1 \) -print -quit)"
+    [ -z "$unexpected" ] || unsafe_path "$unexpected"
+  fi
+}
+
+check_paths() {
+  local item path owner
+  if [ "$SCRIPT_DIR" -ef "$INSTALL_DIR" ]; then
+    echo "ERROR: Run the installer from a separate source directory." >&2
+    exit 1
+  fi
+  for path in "$INSTALL_DIR" "$VENV_DIR"; do
+    [ ! -L "$path" ] || unsafe_path "$path"
+    if [ -e "$path" ]; then
+      [ -d "$path" ] && [ "$(stat -c %u "$path")" = 0 ] || unsafe_path "$path"
+    fi
+  done
+  for item in "${APP_FILES[@]}" templates static; do
+    [ -e "$SCRIPT_DIR/$item" ] || { echo "ERROR: Missing $item in the release." >&2; exit 1; }
+  done
+  for item in "${APP_FILES[@]}" "${DOC_FILES[@]}"; do
+    check_file "$SCRIPT_DIR/$item"
+    check_file "$INSTALL_DIR/$item"
+    if [ -e "$INSTALL_DIR/$item" ]; then
+      [ "$(stat -c %u "$INSTALL_DIR/$item")" = 0 ] || unsafe_path "$INSTALL_DIR/$item"
+    fi
+  done
+  for item in "${APP_TREES[@]}"; do
+    check_tree "$SCRIPT_DIR/$item"
+    check_tree "$INSTALL_DIR/$item"
+    if [ -d "$INSTALL_DIR/$item" ]; then
+      [ "$(stat -c %u "$INSTALL_DIR/$item")" = 0 ] || unsafe_path "$INSTALL_DIR/$item"
+    fi
+  done
+  check_file "$SCRIPT_DIR/secret_key.txt"
+  for path in "$SECRET_PATH" "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"; do
+    check_file "$path"
+    if [ -e "$path" ]; then
+      owner="$(stat -c %U "$path")"
+      [ "$owner" = root ] || [ "$owner" = "$APP_USER" ] || unsafe_path "$path"
+    fi
+  done
+}
 
 PACKAGE_MANAGER=""
 OS_ID="unknown"
@@ -282,12 +343,14 @@ set_app_permissions() {
     chmod -R a+rX "$VENV_DIR"
   fi
 
+  check_file "$SECRET_PATH"
   if [ -f "$SECRET_PATH" ]; then
     chown "$APP_USER:$APP_GROUP" "$SECRET_PATH"
     chmod 600 "$SECRET_PATH"
   fi
 
   for f in "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"; do
+    check_file "$f"
     if [ -e "$f" ]; then
       chown "$APP_USER:$APP_GROUP" "$f"
       chmod 660 "$f" || true
@@ -295,24 +358,32 @@ set_app_permissions() {
   done
 }
 
-secure_backup_dir() {
-  local dir="$1"
-  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
-    return
+backup_installation() {
+  local backup_dir item
+  backup_dir="$(mktemp -d "$INSTALL_DIR/_backup_$(date +%Y%m%d_%H%M%S)_XXXXXX")"
+  echo "Creating pre-upgrade backup in $backup_dir"
+  if [ -f "$DB_PATH" ]; then
+    # Use the system interpreter before touching the application virtualenv.
+    if ! python3 -I "$SCRIPT_DIR/eggscan_backup.py" "$DB_PATH" "$backup_dir/eggscan.db"; then
+      echo "ERROR: Could not create a verified database backup. Upgrade stopped before package changes." >&2
+      echo "Check free disk space and database integrity. Do not restore from $backup_dir." >&2
+      exit 1
+    fi
   fi
-
-  chown root:root "$dir" || true
-  chmod 700 "$dir" || true
-  chown -R root:root "$dir" || true
-  find "$dir" -type d -exec chmod 700 {} \; 2>/dev/null || true
-  find "$dir" -type f -exec chmod 600 {} \; 2>/dev/null || true
-
-  for f in "$dir/eggscan.db" "$dir/eggscan.db-wal" "$dir/eggscan.db-shm" "$dir/secret_key.txt"; do
-    if [ -e "$f" ]; then
-      chown root:root "$f" || true
-      chmod 600 "$f" || true
+  for item in secret_key.txt eggscan.py eggscan_backup.py version.json requirements.txt templates static; do
+    if [ -e "$INSTALL_DIR/$item" ]; then
+      if [ -d "$INSTALL_DIR/$item" ]; then
+        cp -R --no-preserve=all -- "$INSTALL_DIR/$item" "$backup_dir/"
+      else
+        install -T -o root -g root -m 600 "$INSTALL_DIR/$item" "$backup_dir/$item"
+      fi
     fi
   done
+  chown -R root:root "$backup_dir"
+  find "$backup_dir" -type d -exec chmod 700 {} \;
+  find "$backup_dir" -type f -exec chmod 600 {} \;
+  BACKUP_DIR="$backup_dir"
+  echo "Pre-upgrade backup complete."
 }
 
 install_update_sudoers() {
@@ -358,6 +429,13 @@ install_update_sudoers() {
 # ------------------------------------------------------------------------------
 
 detect_platform
+check_paths
+BACKUP_DIR=""
+if [ "$IS_UPGRADE" -eq 1 ]; then
+  need_cmd python3
+  check_python_version
+  backup_installation
+fi
 install_system_packages
 
 need_cmd python3
@@ -417,7 +495,7 @@ echo "Upgrading Python installation tools inside the virtualenv..."
 
 echo
 echo "Installing Python packages from requirements.txt inside venv..."
-"$PIP_BIN" install --upgrade --upgrade-strategy eager -r "$SCRIPT_DIR/requirements.txt"
+"$PIP_BIN" install --only-binary=sqlean.py --upgrade --upgrade-strategy eager -r "$SCRIPT_DIR/requirements.txt"
 "$PYTHON_BIN" -m pip check
 
 echo
@@ -429,6 +507,12 @@ import flask_login
 import flask_bcrypt
 import nmap
 import apprise
+import platform
+if platform.machine() in ("x86_64", "aarch64", "arm64"):
+    import sqlean
+    if sqlean.sqlite_version_info < (3, 51, 3):
+        raise SystemExit("ERROR: bundled SQLite lacks the WAL-reset fix")
+    print(" Bundled SQLite:", sqlean.sqlite_version)
 print(" Python dependencies inside venv look OK.")
 EOF
 
@@ -440,109 +524,26 @@ EOF
 echo
 echo "Copying application files to $INSTALL_DIR (upgrade-safe)..."
 
-if [ ! -f "$SCRIPT_DIR/eggscan.py" ]; then
-  echo "ERROR: eggscan.py not found in $SCRIPT_DIR"
-  exit 1
-fi
-
-BACKUP_DIR=""
-if [ "$IS_UPGRADE" -eq 1 ]; then
-  BACKUP_DIR="$INSTALL_DIR/_backup_$(date +%Y%m%d_%H%M%S)"
-  mkdir -p "$BACKUP_DIR"
-  secure_backup_dir "$BACKUP_DIR"
-fi
-
-if [ -n "$BACKUP_DIR" ] && [ -f "$APP_MAIN" ]; then
-  echo "Backing up existing eggscan.py to $BACKUP_DIR/"
-  cp -a "$APP_MAIN" "$BACKUP_DIR/eggscan.py"
-fi
-
-if [ -n "$BACKUP_DIR" ] && [ -f "$DB_PATH" ]; then
-  echo "Backing up existing eggscan.db to $BACKUP_DIR/"
-  cp -a "$DB_PATH" "$BACKUP_DIR/eggscan.db"
-fi
-
-if [ -n "$BACKUP_DIR" ] && [ -f "$SECRET_PATH" ]; then
-  echo "Backing up existing secret_key.txt to $BACKUP_DIR/"
-  cp -a "$SECRET_PATH" "$BACKUP_DIR/secret_key.txt"
-fi
-
-secure_backup_dir "$BACKUP_DIR"
-
-if [ -n "$BACKUP_DIR" ] && [ -d "$INSTALL_DIR/templates" ]; then
-  echo "Backing up existing templates/ to $BACKUP_DIR/"
-  cp -a "$INSTALL_DIR/templates" "$BACKUP_DIR/" || true
-fi
-
-if [ -n "$BACKUP_DIR" ] && [ -d "$INSTALL_DIR/static" ]; then
-  echo "Backing up existing static/ to $BACKUP_DIR/"
-  cp -a "$INSTALL_DIR/static" "$BACKUP_DIR/" || true
-fi
-
-secure_backup_dir "$BACKUP_DIR"
-
-cp -a "$SCRIPT_DIR/eggscan.py" "$APP_MAIN"
-chmod 755 "$APP_MAIN"
-
-if [ -f "$SCRIPT_DIR/install_eggscan.sh" ]; then
-  cp -a "$SCRIPT_DIR/install_eggscan.sh" "$INSTALL_DIR/install_eggscan.sh"
-  chmod 755 "$INSTALL_DIR/install_eggscan.sh"
-elif [ -f "$SCRIPT_DIR/install.sh" ]; then
-  echo "NOTE: install.sh found; copying it as install_eggscan.sh."
-  cp -a "$SCRIPT_DIR/install.sh" "$INSTALL_DIR/install_eggscan.sh"
-  chmod 755 "$INSTALL_DIR/install_eggscan.sh"
-fi
-
-cp -a "$SCRIPT_DIR/requirements.txt" "$INSTALL_DIR/requirements.txt"
-
-if [ -f "$SCRIPT_DIR/version.json" ]; then
-  cp -a "$SCRIPT_DIR/version.json" "$INSTALL_DIR/version.json"
-else
-  echo "WARNING: version.json not found in $SCRIPT_DIR - continuing without it."
-fi
-
-if [ -d "$SCRIPT_DIR/templates" ]; then
-  mkdir -p "$INSTALL_DIR/templates"
-  rsync -a --delete "$SCRIPT_DIR/templates/" "$INSTALL_DIR/templates/"
-else
-  echo "NOTE: templates/ not found in installer source; leaving existing templates as-is."
-fi
-
-if [ -d "$SCRIPT_DIR/static" ]; then
-  mkdir -p "$INSTALL_DIR/static"
-  rsync -a --delete "$SCRIPT_DIR/static/" "$INSTALL_DIR/static/"
-else
-  echo "NOTE: static/ not found in installer source; leaving existing static as-is."
-fi
-
-if [ -d "$SCRIPT_DIR/scripts" ]; then
-  mkdir -p "$INSTALL_DIR/scripts"
-  rsync -a --delete "$SCRIPT_DIR/scripts/" "$INSTALL_DIR/scripts/"
-fi
-
-if [ -d "$SCRIPT_DIR/systemd" ]; then
-  mkdir -p "$INSTALL_DIR/systemd"
-  rsync -a --delete "$SCRIPT_DIR/systemd/" "$INSTALL_DIR/systemd/"
-fi
-
-if [ -f "$SCRIPT_DIR/CHANGELOG.md" ]; then
-  cp -a "$SCRIPT_DIR/CHANGELOG.md" "$INSTALL_DIR/CHANGELOG.md"
-fi
-if [ -f "$SCRIPT_DIR/README.md" ]; then
-  cp -a "$SCRIPT_DIR/README.md" "$INSTALL_DIR/README.md"
-fi
-if [ -f "$SCRIPT_DIR/LICENSE" ]; then
-  cp -a "$SCRIPT_DIR/LICENSE" "$INSTALL_DIR/LICENSE"
-fi
-
-if [ -f "$SCRIPT_DIR/secret_key.txt" ]; then
-  if [ -f "$SECRET_PATH" ]; then
-    echo "Keeping existing secret_key.txt (not overwriting)."
-  else
-    echo "Copying secret_key.txt (fresh install only)."
-    cp -a "$SCRIPT_DIR/secret_key.txt" "$SECRET_PATH"
-    chmod 600 "$SECRET_PATH" || true
+check_paths
+for item in "${APP_FILES[@]}" "${DOC_FILES[@]}"; do
+  if [ -f "$SCRIPT_DIR/$item" ]; then
+    mode=644
+    if [ "$item" = install_eggscan.sh ] || [ "$item" = eggscan.py ]; then
+      mode=755
+    fi
+    install -T -o root -g root -m "$mode" "$SCRIPT_DIR/$item" "$INSTALL_DIR/$item"
   fi
+done
+
+for item in "${APP_TREES[@]}"; do
+  if [ -d "$SCRIPT_DIR/$item" ]; then
+    install -d -o root -g root -m 755 "$INSTALL_DIR/$item"
+    rsync -r --delete --chown=root:root --chmod=D755,F644 "$SCRIPT_DIR/$item/" "$INSTALL_DIR/$item/"
+  fi
+done
+
+if [ -f "$SCRIPT_DIR/secret_key.txt" ] && [ ! -e "$SECRET_PATH" ]; then
+  install -T -o "$APP_USER" -g "$APP_GROUP" -m 600 "$SCRIPT_DIR/secret_key.txt" "$SECRET_PATH"
 fi
 
 echo "Application files copied."
@@ -555,24 +556,13 @@ echo
 set_app_permissions
 
 echo "Bootstrapping database schema as $APP_USER..."
-if command -v runuser >/dev/null 2>&1; then
-  (
-    cd "$INSTALL_DIR"
-    runuser -u "$APP_USER" -- env PYTHONUNBUFFERED=1 "$PYTHON_BIN" - << 'EOF'
+(
+  cd "$INSTALL_DIR"
+  sudo -u "$APP_USER" -- env PYTHONUNBUFFERED=1 "$PYTHON_BIN" - <<'EOF'
 import eggscan
 print(" Database schema looks OK.")
 EOF
-  )
-else
-  echo "WARNING: runuser not found; bootstrapping as root and fixing ownership afterwards."
-  (
-    cd "$INSTALL_DIR"
-    "$PYTHON_BIN" - << 'EOF'
-import eggscan
-print(" Database schema looks OK.")
-EOF
-  )
-fi
+)
 
 set_app_permissions
 echo
@@ -711,6 +701,38 @@ echo "=== Status for eggscan-scan.service ==="
 systemctl status eggscan-scan.service --no-pager || true
 
 echo
+echo "Checking that EggScan is ready..."
+"$PYTHON_BIN" -I - <<'PY'
+from http.client import HTTPConnection, HTTPException
+import json
+from pathlib import Path
+import subprocess
+import time
+
+version = json.loads(Path("/opt/eggscan/version.json").read_text())["version"]
+services = ("eggscan-web.service", "eggscan-scan.service")
+for attempt in range(30):
+    connection = HTTPConnection("127.0.0.1", 5000, timeout=2)
+    try:
+        # A fresh installation redirects from login to the setup page.
+        connection.request("GET", "/login")
+        response = connection.getresponse()
+        if response.status == 302 and response.getheader("Location") == "/setup":
+            response.read()
+            connection.request("GET", "/setup")
+            response = connection.getresponse()
+        if response.status == 200 and f"v{version}".encode() in response.read():
+            if all(subprocess.run(["systemctl", "is-active", "--quiet", name]).returncode == 0
+                   for name in services):
+                break
+    except (OSError, HTTPException):
+        pass
+    finally:
+        connection.close()
+    time.sleep(1)
+else:
+    raise SystemExit("ERROR: EggScan did not become ready. Check the web and scan service logs.")
+PY
 echo " EggScan installation finished."
 echo " Open the web UI on port 5000 of this machine."
 echo " Virtualenv: $VENV_DIR"
