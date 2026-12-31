@@ -5,7 +5,7 @@ sqlean.py==3.55.0; platform_machine == "x86_64" or platform_machine == "aarch64"
 Flask-Login
 Flask-Bcrypt
 # 0.8 renamed the import package from nmap to python_nmap.
-python-nmap==0.7.1
+python-nmap==0.8.3
 gunicorn
 apprise>=1.11.0
 Markdown
