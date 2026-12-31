@@ -7,7 +7,7 @@ Flask-Bcrypt
 # 0.8 renamed the import package from nmap to python_nmap.
 python-nmap==0.7.1
 gunicorn
-apprise>=1.11.0
+apprise>=2.4.0
 Markdown
 certifi>=2026.10.19
 idna>=3.15
