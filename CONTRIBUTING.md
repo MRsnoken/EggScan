@@ -67,6 +67,21 @@ Please open an issue first before starting larger changes.
 
 ## 🧪 Testing
 
+After installing the application dependencies, run the regression tests from
+the repository root with `python -m unittest discover -s tests -v`. The suite
+uses temporary SQLite databases, concurrent readers and writers, simulated
+discovery and mocked notification delivery. Do not configure production
+credentials or network targets for tests. Verify the SQLite version through
+EggScan's SQLAlchemy connection, since the system interpreter can load a
+different library.
+
+CI checks the native dependencies on Python 3.10, 3.11 and 3.14 and runs the
+suite in each built image with networking disabled. The weekly audit checks
+the resolved native packages and `docker/requirements.lock`. Dependabot
+monitors `requirements.txt`; refresh the Docker pins separately and verify
+both builds. Image validation blocks high and critical findings with a
+published fix. Review unfixed findings separately before release.
+
 Before submitting a PR:
 - Test fresh install using `install_eggscan.sh`
 - Test upgrade from a previous version if applicable

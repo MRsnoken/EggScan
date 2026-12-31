@@ -13,7 +13,8 @@ import json
 import secrets
 import argparse
 import tempfile
-import sqlite3
+from pathlib import Path
+from eggscan_backup import InsufficientSpace, create_backup, sqlite3
 import io
 import csv
 import pwd
@@ -125,7 +126,7 @@ APP_VERSION = load_version()
 app = Flask(__name__, template_folder="templates", static_folder="static")
 app.config["SECRET_KEY"] = load_or_create_secret_key()
 app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{DB_FILE}"
-app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"connect_args": {"timeout": 5}}
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"module": sqlite3, "connect_args": {"timeout": 5}}
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 
 db = SQLAlchemy(app)
@@ -327,18 +328,28 @@ def ensure_db_schema():
 def configure_sqlite_for_concurrency():
     with app.app_context():
         try:
-            db.session.execute(text("PRAGMA journal_mode=WAL;"))
+            version = db.session.execute(text("SELECT sqlite_version()")).scalar_one()
+            mode = db.session.execute(text("PRAGMA journal_mode=WAL")).scalar_one().lower()
             db.session.execute(text("PRAGMA synchronous=NORMAL;"))
             db.session.execute(text("PRAGMA busy_timeout=5000;"))
             db.session.commit()
         except Exception:
             db.session.rollback()
+            app.logger.exception("Could not configure SQLite %s", sqlite3.sqlite_version)
+            raise
+        print(f"EggScan SQLite {version} ({sqlite3.__name__}), journal_mode={mode}", flush=True)
+        if mode != "wal":
+            app.logger.warning("SQLite returned %s instead of WAL", mode)
+        if sqlite3.__name__ == "sqlite3":
+            app.logger.warning("Using system SQLite. Verify the WAL-reset fix with your distribution.")
+
+
 ensure_db_schema()
 configure_sqlite_for_concurrency()
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return db.session.get(User, int(user_id))
 
 
 # ---------------------------
@@ -694,6 +705,7 @@ TRANSLATIONS = {
         "FLASH_CONFIG_SNAPSHOT_EXPORT_FAILED": "Kunde inte exportera snapshot: {error}",
         "FLASH_QUICK_TAGS_UPDATED": "Snabbtaggar uppdaterade!",
         "FLASH_DB_BACKUP_FAILED": "Kunde inte skapa databasbackup: {error}",
+        "FLASH_BACKUP_SPACE": "För lite ledigt utrymme för en säkerhetskopia. Frigör plats på disken och försök igen.",
         "FLASH_AJAX_MARK_KNOWN_FAIL": "Kunde inte markera enheten som känd.",
         "FLASH_AJAX_SUBNET_ORDER_FAIL": "Kunde inte spara subnätsordning.",
         "FLASH_AJAX_SCAN_STATUS_FAIL": "Kunde inte hämta skanningsstatus. Uppdatera sidan.",
@@ -1183,6 +1195,7 @@ TRANSLATIONS = {
         "FLASH_CONFIG_SNAPSHOT_EXPORT_FAILED": "Could not export snapshot: {error}",
         "FLASH_QUICK_TAGS_UPDATED": "Quick tags updated!",
         "FLASH_DB_BACKUP_FAILED": "Could not create database backup: {error}",
+        "FLASH_BACKUP_SPACE": "Not enough disk space for a backup. Free up space and try again.",
         "FLASH_AJAX_MARK_KNOWN_FAIL": "Could not mark device as known.",
         "FLASH_AJAX_SUBNET_ORDER_FAIL": "Could not save subnet order.",
         "FLASH_AJAX_SCAN_STATUS_FAIL": "Could not fetch scan status. Refresh the page.",
@@ -4601,48 +4614,30 @@ def backup_db():
         flash(t("FLASH_STATUS_ADMIN_ONLY"), "danger")
         return redirect(url_for("index"))
 
-    src_conn = None
-    dst_conn = None
-    temp_path = None
-
     try:
-        fd, temp_path = tempfile.mkstemp(prefix="eggscan_backup_", suffix=".db")
-        os.close(fd)
-
-        src_conn = sqlite3.connect(f"file:{DB_FILE}?mode=ro", uri=True, timeout=30)
-        dst_conn = sqlite3.connect(temp_path, timeout=30)
-        src_conn.backup(dst_conn)
-        dst_conn.commit()
-
-        with open(temp_path, "rb") as f:
-            payload = f.read()
+        # Use the data volume, not Docker's small /tmp. On Linux the open
+        # file remains readable after unlink, even if the client disconnects.
+        with tempfile.TemporaryDirectory(prefix=".backup-", dir=DATA_DIR) as directory:
+            snapshot = Path(directory) / "eggscan.db"
+            create_backup(Path(DB_FILE), snapshot)
+            size = snapshot.stat().st_size
+            stream = snapshot.open("rb")
+        try:
+            fname = f"eggscan_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+            response = send_file(stream, as_attachment=True, download_name=fname,
+                                 mimetype="application/octet-stream", conditional=False)
+            response.content_length = size
+            response.cache_control.no_store = True
+            return response
+        except Exception:
+            stream.close()
+            raise
+    except InsufficientSpace:
+        flash(t("FLASH_BACKUP_SPACE"), "danger")
+        return redirect(url_for("index"))
     except Exception as e:
         flash(tf("FLASH_DB_BACKUP_FAILED", error=str(e)), "danger")
         return redirect(url_for("index"))
-    finally:
-        try:
-            if dst_conn is not None:
-                dst_conn.close()
-        except Exception:
-            pass
-        try:
-            if src_conn is not None:
-                src_conn.close()
-        except Exception:
-            pass
-        try:
-            if temp_path and os.path.exists(temp_path):
-                os.remove(temp_path)
-        except Exception:
-            pass
-
-    fname = f"eggscan_backup_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
-    return send_file(
-        io.BytesIO(payload),
-        as_attachment=True,
-        download_name=fname,
-        mimetype="application/octet-stream"
-    )
 
 
 def csv_safe_cell(value) -> str:
